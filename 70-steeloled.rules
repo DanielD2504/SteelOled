@@ -1,0 +1,3 @@
+# Allow the active desktop user (logind uaccess ACL) to write the SteelSeries HID interfaces.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1612", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1290", TAG+="uaccess"
