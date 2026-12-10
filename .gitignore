@@ -1,3 +1,7 @@
 /steel_oled
 /steel_oled_cpp
 *.tmp.*
+/bin/
+/obj/
+*.user
+*.suo
