@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Steel OLED Companion
+Comment=Show media and notifications on SteelSeries OLED displays
+Exec=/home/daniel/Documents/Codex/2026-12-08/thi/outputs/SteelOLED-Linux/Build-and-Run.sh
+Path=/home/daniel/Documents/Codex/2026-12-08/thi/outputs/SteelOLED-Linux
+Terminal=false
+Categories=Utility;
+StartupNotify=true
