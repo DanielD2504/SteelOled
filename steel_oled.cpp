@@ -5,6 +5,7 @@
 #include <cairo.h>
 #include <pango/pangocairo.h>
 #include <glib/gstdio.h>
+#include <glib-unix.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@
 #include <thread>
 #include <vector>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -257,6 +259,7 @@ static std::vector<unsigned char> render_frame(int height,const std::vector<Elem
 struct App {
     GtkApplication* app=nullptr; GtkWidget* window=nullptr; GtkWidget* device_label=nullptr; GtkWidget* mode_label=nullptr; GtkWidget* preview=nullptr;
     GDBusConnection* tray_bus=nullptr; guint tray_item_registration=0,tray_menu_registration=0; bool app_held=false,start_hidden=false;
+    GDBusConnection* system_bus=nullptr; guint sleep_subscription=0,shutdown_subscription=0,term_signal_source=0,int_signal_source=0;
     Settings settings; std::map<unsigned short,Device> devices; std::mutex hid_mutex,notice_mutex;
     std::vector<Notice> notices; std::optional<Notice> current_notice; Clock::time_point keyboard_notice_until{},dock_notice_until{},notice_until{};
     std::string title,artist,status; bool paused=false; Clock::time_point stopped_at{},song_started=Clock::now(),notice_started=Clock::now(),last_activity=Clock::now();
@@ -264,7 +267,7 @@ struct App {
     Clock::time_point last_battery_poll{};
     static void activate(GtkApplication*,gpointer p){auto*a=static_cast<App*>(p);if(a->window)a->show_window();else a->build_ui();}
     void set_label(GtkWidget*w,const std::string&s){gtk_label_set_text(GTK_LABEL(w),s.c_str());}
-    void build_ui(); void connect_devices(); bool tick(); void start_workers(); void media_poll(); void notice_worker(); void ipc_worker(); void draw_devices(); void show_settings(); void show_layout_editor(); void save_hotkey(); void apply_gtk_theme(); void setup_tray(); void show_window(); void quit_app();
+    void build_ui(); void connect_devices(); bool tick(); void start_workers(); void media_poll(); void notice_worker(); void ipc_worker(); void draw_devices(); void show_settings(); void show_layout_editor(); void save_hotkey(); void apply_gtk_theme(); void setup_tray(); void setup_power_events(); void blank_devices(); void show_window(); void quit_app();
     std::vector<Element> scene(const std::string&d,const std::string&s){std::vector<Element>v;for(auto&e:settings.elements)if(e.device==d&&e.scene==s)v.push_back(e);return v;}
     void accept_notice(Notice n){for(auto&f:settings.ignored){auto lower=[](std::string x){std::transform(x.begin(),x.end(),x.begin(),[](unsigned char c){return std::tolower(c);});return x;};if(lower(n.app).find(lower(f))!=std::string::npos)return;}if(current_notice)notices.push_back(std::move(n));else{current_notice=std::move(n);notice_started=Clock::now();keyboard_notice_until=notice_started+std::chrono::seconds(settings.keyboard_notice_min);dock_notice_until=notice_started+std::chrono::seconds(settings.dock_notice_min);notice_until=std::max(keyboard_notice_until,dock_notice_until);last_activity=notice_started;}}
     void skip_notice(){std::lock_guard<std::mutex>g(notice_mutex);current_notice.reset();if(!notices.empty()){current_notice=notices.front();notices.erase(notices.begin());notice_started=Clock::now();keyboard_notice_until=notice_started+std::chrono::seconds(settings.keyboard_notice_min);dock_notice_until=notice_started+std::chrono::seconds(settings.dock_notice_min);notice_until=std::max(keyboard_notice_until,dock_notice_until);}else notice_until=Clock::now();}
@@ -369,6 +372,30 @@ void App::connect_devices(){std::lock_guard<std::mutex>guard(hid_mutex);for(auto
     hid_free_enumeration(list);std::string line=found.empty()?"No writable OLED interface opened. Run Install-HID-Permissions.sh and reconnect the devices.":"Connected: ";for(size_t i=0;i<found.size();++i){if(i)line+=", ";line+=found[i];}set_label(device_label,line);
 }
 
+void App::blank_devices(){
+    std::lock_guard<std::mutex>guard(hid_mutex);
+    for(auto&[pid,d]:devices){
+        if(!d.handle||d.feature_len<2)continue;
+        std::vector<unsigned char>report(d.feature_len,0);
+        report[0]=0;report[1]=pid==APEX_PID?0x61:0xD2;
+        hid_send_feature_report(d.handle,report.data(),report.size());
+    }
+}
+
+void App::setup_power_events(){
+    GError*error=nullptr;system_bus=g_bus_get_sync(G_BUS_TYPE_SYSTEM,nullptr,&error);
+    if(!system_bus){if(error){g_warning("Could not listen for system suspend and shutdown events: %s",error->message);g_error_free(error);}return;}
+    auto callback=+[](GDBusConnection*,const gchar*,const gchar*,const gchar*,const gchar*signal,GVariant*parameters,gpointer data){
+        auto*a=static_cast<App*>(data);gboolean active=FALSE;g_variant_get(parameters,"(b)",&active);
+        if(g_str_equal(signal,"PrepareForSleep")){if(active)a->blank_devices();else a->draw_devices();}
+        else if(active)a->blank_devices();
+    };
+    sleep_subscription=g_dbus_connection_signal_subscribe(system_bus,"org.freedesktop.login1","org.freedesktop.login1.Manager","PrepareForSleep","/org/freedesktop/login1",nullptr,G_DBUS_SIGNAL_FLAGS_NONE,callback,this,nullptr);
+    shutdown_subscription=g_dbus_connection_signal_subscribe(system_bus,"org.freedesktop.login1","org.freedesktop.login1.Manager","PrepareForShutdown","/org/freedesktop/login1",nullptr,G_DBUS_SIGNAL_FLAGS_NONE,callback,this,nullptr);
+    term_signal_source=g_unix_signal_add(SIGTERM,+[](gpointer data)->gboolean{auto*a=static_cast<App*>(data);a->blank_devices();g_application_quit(G_APPLICATION(a->app));return G_SOURCE_REMOVE;},this);
+    int_signal_source=g_unix_signal_add(SIGINT,+[](gpointer data)->gboolean{auto*a=static_cast<App*>(data);a->blank_devices();g_application_quit(G_APPLICATION(a->app));return G_SOURCE_REMOVE;},this);
+}
+
 static gboolean gtk_theme_system_dark=FALSE;
 static bool gtk_theme_baseline_captured=false;
 void App::apply_gtk_theme(){GtkSettings*gtk_settings=gtk_settings_get_for_display(gdk_display_get_default());if(!gtk_settings)return;GParamSpec*property=g_object_class_find_property(G_OBJECT_GET_CLASS(gtk_settings),"gtk-application-prefer-dark-theme");if(!property)return;if(!gtk_theme_baseline_captured){g_object_get(gtk_settings,"gtk-application-prefer-dark-theme",&gtk_theme_system_dark,nullptr);gtk_theme_baseline_captured=true;}gboolean prefer_dark=settings.gtk_theme_mode=="Dark"?TRUE:settings.gtk_theme_mode=="Light"?FALSE:gtk_theme_system_dark;g_object_set(gtk_settings,"gtk-application-prefer-dark-theme",prefer_dark,nullptr);}
@@ -379,7 +406,7 @@ void App::build_ui(){apply_gtk_theme();window=gtk_application_window_new(app);gt
     GtkWidget*cards=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,14);gtk_widget_set_vexpand(cards,TRUE);GtkWidget*device_card=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_widget_add_css_class(device_card,"card");gtk_widget_set_size_request(device_card,300,-1);GtkWidget*device_title=gtk_label_new("CONNECTED DISPLAYS");gtk_widget_add_css_class(device_title,"heading");gtk_widget_set_halign(device_title,GTK_ALIGN_START);device_label=gtk_label_new("Searching for OLEDs…");gtk_label_set_wrap(GTK_LABEL(device_label),TRUE);gtk_label_set_xalign(GTK_LABEL(device_label),0);gtk_label_set_yalign(GTK_LABEL(device_label),0);gtk_widget_set_vexpand(device_label,TRUE);GtkWidget*renderer_title=gtk_label_new("RENDERER");gtk_widget_add_css_class(renderer_title,"heading");gtk_widget_set_halign(renderer_title,GTK_ALIGN_START);mode_label=gtk_label_new(windows_fonts?"Windows Segoe UI and Consolas fonts loaded":"GTK / Cairo rendering active");gtk_label_set_wrap(GTK_LABEL(mode_label),TRUE);gtk_label_set_xalign(GTK_LABEL(mode_label),0);gtk_box_append(GTK_BOX(device_card),device_title);gtk_box_append(GTK_BOX(device_card),device_label);gtk_box_append(GTK_BOX(device_card),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));gtk_box_append(GTK_BOX(device_card),renderer_title);gtk_box_append(GTK_BOX(device_card),mode_label);
     GtkWidget*media_card=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_widget_add_css_class(media_card,"card");gtk_widget_set_hexpand(media_card,TRUE);GtkWidget*media_title=gtk_label_new("NOW PLAYING");gtk_widget_add_css_class(media_title,"heading");gtk_widget_set_halign(media_title,GTK_ALIGN_START);preview=gtk_label_new("Waiting for media or notifications");gtk_label_set_wrap(GTK_LABEL(preview),TRUE);gtk_label_set_xalign(GTK_LABEL(preview),0);gtk_label_set_yalign(GTK_LABEL(preview),0);gtk_widget_add_css_class(preview,"title-2");gtk_widget_set_vexpand(preview,TRUE);GtkWidget*media_hint=gtk_label_new("Playback and notification content is mirrored to the selected OLED scenes.");gtk_label_set_wrap(GTK_LABEL(media_hint),TRUE);gtk_label_set_xalign(GTK_LABEL(media_hint),0);gtk_widget_add_css_class(media_hint,"dim-label");gtk_box_append(GTK_BOX(media_card),media_title);gtk_box_append(GTK_BOX(media_card),preview);gtk_box_append(GTK_BOX(media_card),media_hint);gtk_box_append(GTK_BOX(cards),device_card);gtk_box_append(GTK_BOX(cards),media_card);gtk_box_append(GTK_BOX(root),cards);
     GtkWidget*actions=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,9);GtkWidget*find=gtk_button_new_with_label("Reconnect displays");g_signal_connect_swapped(find,"clicked",G_CALLBACK(+[](App*a){a->connect_devices();}),this);gtk_box_append(GTK_BOX(actions),find);GtkWidget*skip=gtk_button_new_with_label("Skip notification");g_signal_connect_swapped(skip,"clicked",G_CALLBACK(+[](App*a){a->skip_notice();}),this);gtk_box_append(GTK_BOX(actions),skip);GtkWidget*spacer=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,0);gtk_widget_set_hexpand(spacer,TRUE);gtk_box_append(GTK_BOX(actions),spacer);GtkWidget*settings_btn=gtk_button_new_with_label("Settings");g_signal_connect_swapped(settings_btn,"clicked",G_CALLBACK(+[](App*a){a->show_settings();}),this);gtk_box_append(GTK_BOX(actions),settings_btn);GtkWidget*layout_btn=gtk_button_new_with_label("Visual OLED Layout");gtk_widget_add_css_class(layout_btn,"suggested-action");g_signal_connect_swapped(layout_btn,"clicked",G_CALLBACK(+[](App*a){a->show_layout_editor();}),this);gtk_box_append(GTK_BOX(actions),layout_btn);gtk_box_append(GTK_BOX(root),actions);
-    gtk_window_set_child(GTK_WINDOW(window),root);if(!app_held){g_application_hold(G_APPLICATION(app));app_held=true;}setup_tray();if(!start_hidden)gtk_window_present(GTK_WINDOW(window));connect_devices();start_workers();g_timeout_add(250,+[](gpointer p)->gboolean{return static_cast<App*>(p)->tick()?G_SOURCE_CONTINUE:G_SOURCE_REMOVE;},this);
+    gtk_window_set_child(GTK_WINDOW(window),root);if(!app_held){g_application_hold(G_APPLICATION(app));app_held=true;}setup_tray();if(!start_hidden)gtk_window_present(GTK_WINDOW(window));connect_devices();setup_power_events();start_workers();g_timeout_add(250,+[](gpointer p)->gboolean{return static_cast<App*>(p)->tick()?G_SOURCE_CONTINUE:G_SOURCE_REMOVE;},this);
 }
 
 void App::start_workers(){std::thread([this]{media_poll();}).detach();std::thread([this]{notice_worker();}).detach();std::thread([this]{ipc_worker();}).detach();}
@@ -646,5 +673,5 @@ bool App::tick(){draw_devices();return true;}
 int main(int argc,char**argv){
     if(argc>1&&std::string(argv[1])=="--skip-notification"){int fd=socket(AF_UNIX,SOCK_DGRAM,0);if(fd<0)return 1;sockaddr_un addr{};addr.sun_family=AF_UNIX;std::string path=cpp_socket_path();std::snprintf(addr.sun_path,sizeof addr.sun_path,"%s",path.c_str());const char msg[]="skip-notification";int rc=sendto(fd,msg,sizeof(msg)-1,0,reinterpret_cast<sockaddr*>(&addr),sizeof addr);close(fd);return rc<0?1:0;}
     bool start_hidden=false;std::vector<char*> app_args;app_args.push_back(argv[0]);for(int i=1;i<argc;++i){if(std::string(argv[i])=="--start-hidden")start_hidden=true;else app_args.push_back(argv[i]);}
-    App a;a.start_hidden=start_hidden;load_settings(a.settings);a.windows_fonts=register_windows_fonts();hid_init();a.app=gtk_application_new("com.steelseries.SteelOLED",G_APPLICATION_DEFAULT_FLAGS);g_signal_connect(a.app,"activate",G_CALLBACK(App::activate),&a);int status=g_application_run(G_APPLICATION(a.app),int(app_args.size()),app_args.data());for(auto&[p,d]:a.devices)if(d.handle)hid_close(d.handle);hid_exit();g_object_unref(a.app);return status;
+    App a;a.start_hidden=start_hidden;load_settings(a.settings);a.windows_fonts=register_windows_fonts();hid_init();a.app=gtk_application_new("com.steelseries.SteelOLED",G_APPLICATION_DEFAULT_FLAGS);g_signal_connect(a.app,"activate",G_CALLBACK(App::activate),&a);int status=g_application_run(G_APPLICATION(a.app),int(app_args.size()),app_args.data());a.blank_devices();if(a.system_bus)g_object_unref(a.system_bus);for(auto&[p,d]:a.devices)if(d.handle)hid_close(d.handle);hid_exit();g_object_unref(a.app);return status;
 }
